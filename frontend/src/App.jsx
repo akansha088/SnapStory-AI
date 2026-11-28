@@ -2,7 +2,8 @@
 
 import { supabase } from './supabase'
 import Auth from './Auth'
-import { useRef, useState, useEffect  } from "react";
+import { useRef, useState, useEffect } from "react";
+import { jsPDF } from "jspdf";
 
 function App() {
   const [user, setUser] = useState(null);
@@ -24,6 +25,8 @@ function App() {
   const [showAuthPrompt, setShowAuthPrompt] = useState(false);
   const [showCreditsInfo, setShowCreditsInfo] = useState(false);
   const [slideSize, setSlideSize] = useState("portrait");
+  const [exportFormat, setExportFormat] = useState("png");
+  const [isExporting, setIsExporting] = useState(false);
 
   // Check the current Supabase login session
   useEffect(() => {
@@ -307,21 +310,202 @@ function App() {
     setFiles((current) => current.filter((item) => item.id !== slideId));
   };
 
+  const getSlideDimensions = () => {
+    if (slideSize === "square") return { width: 1080, height: 1080 };
+    if (slideSize === "landscape") return { width: 1080, height: 566 };
+    return { width: 1080, height: 1350 };
+  };
+
+  const createSlideCanvas = async (slide) => {
+    const { width, height } = getSlideDimensions();
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+
+    if (!context) throw new Error("Could not prepare the slide for export.");
+
+    const image = new Image();
+    image.src = slide.preview;
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => reject(new Error(`Could not load ${slide.file?.name || "a slide photo"}.`));
+    });
+
+    // Fill the slide while keeping the photo's aspect ratio (cover crop).
+    const scale = Math.max(width / image.naturalWidth, height / image.naturalHeight);
+    const drawWidth = image.naturalWidth * scale;
+    const drawHeight = image.naturalHeight * scale;
+    const offsetX = (width - drawWidth) / 2;
+    const offsetY = (height - drawHeight) / 2;
+    context.drawImage(image, offsetX, offsetY, drawWidth, drawHeight);
+
+    // Add a subtle dark gradient behind readable slide text.
+    const gradient = context.createLinearGradient(0, height * 0.58, 0, height);
+    gradient.addColorStop(0, "rgba(25, 22, 19, 0)");
+    gradient.addColorStop(1, "rgba(25, 22, 19, 0.78)");
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, width, height);
+
+    const sidePadding = Math.round(width * 0.075);
+    const headingSize = Math.round(width * 0.055);
+    const captionSize = Math.round(width * 0.025);
+    const textBottom = Math.round(height * 0.09);
+    const maxTextWidth = width - sidePadding * 2;
+
+    context.textAlign = "left";
+    context.textBaseline = "alphabetic";
+    context.fillStyle = "#ffffff";
+    context.font = `600 ${headingSize}px Arial, sans-serif`;
+
+    const wrapText = (text, font, maxWidth) => {
+      context.font = font;
+      const words = String(text || "").split(/\s+/).filter(Boolean);
+      const lines = [];
+      let line = "";
+      for (const word of words) {
+        const candidate = line ? `${line} ${word}` : word;
+        if (context.measureText(candidate).width > maxWidth && line) {
+          lines.push(line);
+          line = word;
+        } else {
+          line = candidate;
+        }
+      }
+      if (line) lines.push(line);
+      return lines;
+    };
+
+    const headingFont = `600 ${headingSize}px Arial, sans-serif`;
+    const captionFont = `${captionSize}px Arial, sans-serif`;
+    const headingLines = wrapText(slide.heading, headingFont, maxTextWidth).slice(0, 3);
+    const captionLines = wrapText(slide.caption, captionFont, maxTextWidth).slice(0, 4);
+    const headingLineHeight = Math.round(headingSize * 1.18);
+    const captionLineHeight = Math.round(captionSize * 1.45);
+    const totalTextHeight =
+      headingLines.length * headingLineHeight +
+      (captionLines.length ? Math.round(captionSize * 0.8) + captionLines.length * captionLineHeight : 0);
+    let y = height - textBottom - totalTextHeight + headingLineHeight;
+
+    context.font = headingFont;
+    headingLines.forEach((line) => {
+      context.fillText(line, sidePadding, y, maxTextWidth);
+      y += headingLineHeight;
+    });
+
+    if (captionLines.length) {
+      y += Math.round(captionSize * 0.8);
+      context.font = captionFont;
+      context.fillStyle = "rgba(255,255,255,0.92)";
+      captionLines.forEach((line) => {
+        context.fillText(line, sidePadding, y, maxTextWidth);
+        y += captionLineHeight;
+      });
+    }
+
+    context.fillStyle = "rgba(255,255,255,0.8)";
+    context.font = `${Math.round(width * 0.018)}px Arial, sans-serif`;
+    context.fillText(`SNAPSTORY  ·  ${String(slides.indexOf(slide) + 1).padStart(2, "0")}`, sidePadding, height - Math.round(height * 0.035));
+
+    return canvas;
+  };
+
+  const canvasToBlob = (canvas, mimeType, quality = 0.95) =>
+    new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("The browser could not create the download file."));
+      }, mimeType, quality);
+    });
+
+  const saveBlob = (blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const exportCarousel = async () => {
+    if (!slides.length) {
+      setMessage("Generate a carousel before downloading.");
+      return;
+    }
+
+    setIsExporting(true);
+    setMessage("");
+
+    try {
+      const canvases = [];
+      for (const slide of slides) {
+        canvases.push(await createSlideCanvas(slide));
+      }
+
+      if (exportFormat === "pdf") {
+        const { width, height } = getSlideDimensions();
+        const pdf = new jsPDF({
+          orientation: width >= height ? "landscape" : "portrait",
+          unit: "px",
+          format: [width, height],
+          compress: true,
+        });
+
+        for (let index = 0; index < canvases.length; index += 1) {
+          if (index > 0) pdf.addPage([width, height], width >= height ? "landscape" : "portrait");
+          const imageData = canvases[index].toDataURL("image/jpeg", 0.95);
+          pdf.addImage(imageData, "JPEG", 0, 0, width, height, undefined, "FAST");
+        }
+
+        pdf.save("snapstory-carousel.pdf");
+      } else {
+        const mimeType = exportFormat === "jpg" ? "image/jpeg" : "image/png";
+        const extension = exportFormat === "jpg" ? "jpg" : "png";
+
+        // Each carousel slide is downloaded as an individual image file.
+        for (let index = 0; index < canvases.length; index += 1) {
+          const blob = await canvasToBlob(canvases[index], mimeType, 0.94);
+          saveBlob(blob, `snapstory-slide-${String(index + 1).padStart(2, "0")}.${extension}`);
+          await new Promise((resolve) => window.setTimeout(resolve, 250));
+        }
+      }
+
+      // Credit deduction is intentionally not done in the browser.
+      // It must be connected to a secure server-side Supabase operation.
+      setMessage(
+        exportFormat === "pdf"
+          ? "Your PDF carousel has been exported. Credit deduction will be enabled after secure server-side verification is connected."
+          : `Your ${exportFormat.toUpperCase()} slides have been exported. If your browser asks, allow multiple downloads. Credit deduction will be enabled after secure server-side verification is connected.`
+      );
+    } catch (error) {
+      console.error("Carousel export error:", error);
+      setMessage(error.message || "Could not export the carousel. Please try again.");
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const handleDownload = () => {
-    // Only ask visitors to sign in when they request a download.
-    // Existing signed-in users continue without seeing the login prompt again.
+    // Ask visitors to sign in only when they request a download.
     if (!user) {
       setShowAuthPrompt(true);
       return;
     }
 
-    if (creditsRemaining === 0) {
+    if (creditsLoading || creditsRemaining === null) {
+      setMessage("Please wait while we check your available credits.");
+      return;
+    }
+
+    if (creditsRemaining <= 0) {
       setShowCreditsInfo(true);
       setMessage("You have used all your available credits. Check the credits information for upcoming plans.");
       return;
     }
 
-    setMessage("Your carousel preview is ready. Download/export will be enabled when the carousel export feature is connected.");
+    exportCarousel();
   };
 
     if (authLoading) {
@@ -838,16 +1022,35 @@ function App() {
                     </div>
                   )}
 
-                  <div className="mt-8 text-center">
+                  <div className="mt-8 flex flex-col items-center gap-4">
+                    <div className="flex flex-col items-start gap-2 sm:flex-row sm:items-center">
+                      <label htmlFor="export-format" className="text-sm font-semibold text-[#625b52]">
+                        Export format
+                      </label>
+                      <select
+                        id="export-format"
+                        value={exportFormat}
+                        onChange={(event) => setExportFormat(event.target.value)}
+                        className="rounded-xl border border-[#e4d6c8] bg-white px-4 py-2.5 text-sm text-[#29251f] outline-none focus:border-[#d98255]"
+                      >
+                        <option value="png">PNG · Individual slides</option>
+                        <option value="jpg">JPG · Individual slides</option>
+                        <option value="pdf">PDF · All slides in one file</option>
+                      </select>
+                    </div>
                     <button
                       type="button"
                       onClick={handleDownload}
-                      className="rounded-full bg-[#29251f] px-8 py-3 text-sm font-semibold text-white transition hover:bg-[#d98255]"
+                      disabled={isExporting || slides.length === 0}
+                      className="rounded-full bg-[#29251f] px-8 py-3 text-sm font-semibold text-white transition hover:bg-[#d98255] disabled:cursor-wait disabled:opacity-60"
                     >
-                      Download Carousel ↓
+                      {isExporting ? "Preparing download..." : "Download Carousel ↓"}
                     </button>
+                    <p className="max-w-xl text-center text-xs leading-5 text-[#898176]">
+                      PNG and JPG download each slide separately. PDF combines all slides into one file.
+                    </p>
                     {!user && (
-                      <p className="mt-3 text-xs text-[#898176]">
+                      <p className="mt-1 text-xs text-[#898176]">
                         Sign in or create a free account when you're ready to download.
                       </p>
                     )}
