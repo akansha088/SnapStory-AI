@@ -16,6 +16,11 @@ function App() {
 
   const [files, setFiles] = useState([]);
   const [slides, setSlides] = useState([]);
+  const [carouselTitle, setCarouselTitle] = useState("");
+  const [carouselHook, setCarouselHook] = useState("");
+  const [carouselCaption, setCarouselCaption] = useState("");
+  const [carouselHashtags, setCarouselHashtags] = useState([]);
+  const [carouselCta, setCarouselCta] = useState("");
   const [showEditor, setShowEditor] = useState(false);
   const [userPrompt, setUserPrompt] = useState("");
   const [isGenerated, setIsGenerated] = useState(false);
@@ -27,6 +32,7 @@ function App() {
   const [slideSize, setSlideSize] = useState("portrait");
   const [exportFormat, setExportFormat] = useState("png");
   const [isExporting, setIsExporting] = useState(false);
+  const [selectedElementId, setSelectedElementId] = useState(null);
 
   // Check the current Supabase login session
   useEffect(() => {
@@ -233,24 +239,77 @@ function App() {
 
     console.log("Backend response:", data);
 
-    // Build the first preview from the uploaded photos. The backend currently
-    // validates the images; AI-generated copy and design will be connected later.
-    setSlides(files.map((item, index) => ({
-      ...item,
-      heading: `Slide ${String(index + 1).padStart(2, "0")}`,
-      caption: "Add a caption to tell the story behind this photo.",
-    })));
+    // Use Gemini's selected photo order and AI-written slide content.
+    const carousel = data.carousel_content;
+    if (!carousel || !Array.isArray(carousel.slides) || carousel.slides.length === 0) {
+      throw new Error("The AI response did not contain any carousel slides. Please try again.");
+    }
+
+    const generatedSlides = carousel.slides.map((aiSlide, index) => {
+      const photoNumber = Number(aiSlide.photo_number);
+      const photoIndex = Number.isInteger(photoNumber) && photoNumber > 0
+        ? photoNumber - 1
+        : index;
+      const sourcePhoto = files[photoIndex];
+
+      if (!sourcePhoto) {
+        throw new Error(`The AI selected photo ${photoNumber}, but that photo was not found.`);
+      }
+
+      const heading = aiSlide.heading || `Slide ${String(index + 1).padStart(2, "0")}`;
+      const caption = aiSlide.caption || "";
+      const elements = [
+        {
+          id: crypto.randomUUID(),
+          type: "text",
+          text: heading,
+          x: 8,
+          y: 72,
+          fontSize: 5.5,
+          color: "#ffffff",
+          align: "left",
+        },
+      ];
+
+      if (caption) {
+        elements.push({
+          id: crypto.randomUUID(),
+          type: "text",
+          text: caption,
+          x: 8,
+          y: 82,
+          fontSize: 2.5,
+          color: "#ffffff",
+          align: "left",
+        });
+      }
+
+      return {
+        ...sourcePhoto,
+        heading,
+        caption,
+        purpose: aiSlide.purpose || "",
+        elements,
+      };
+    });
+
+    setSlides(generatedSlides);
+    setCarouselTitle(carousel.carousel_title || "Your AI Carousel");
+    setCarouselHook(carousel.hook || "");
+    setCarouselCaption(carousel.instagram_caption || "");
+    setCarouselHashtags(Array.isArray(carousel.hashtags) ? carousel.hashtags : []);
+    setCarouselCta(carousel.final_slide_cta || "");
     setShowEditor(false);
     setSelectedTemplate("AI Original");
     setIsGenerated(true);
 
     setMessage(
-      `Successfully sent ${data.total_photos} photos to the backend!`
+      `Your AI carousel is ready with ${generatedSlides.length} selected slides!`
     );
 
   } catch (error) {
     console.error("Error:", error);
-    setMessage("Unable to connect to backend. Please check your server.");
+    setMessage(error.message || "Unable to generate your carousel. Please try again.");
   } finally {
     setIsGenerating(false);
   }
@@ -259,6 +318,63 @@ function App() {
   const updateSlide = (id, field, value) => {
     setSlides((current) => current.map((slide) =>
       slide.id === id ? { ...slide, [field]: value } : slide
+    ));
+  };
+
+  const updateSlideElement = (slideId, elementId, changes) => {
+    setSlides((current) => current.map((slide) =>
+      slide.id === slideId
+        ? { ...slide, elements: (slide.elements || []).map((element) =>
+            element.id === elementId ? { ...element, ...changes } : element
+          ) }
+        : slide
+    ));
+  };
+
+  const addTextElement = (slideId) => {
+    const element = {
+      id: crypto.randomUUID(), type: "text", text: "Your text here",
+      x: 8, y: 18, fontSize: 4, color: "#ffffff", align: "left",
+    };
+    setSlides((current) => current.map((slide) =>
+      slide.id === slideId
+        ? { ...slide, elements: [...(slide.elements || []), element] }
+        : slide
+    ));
+    setSelectedElementId(element.id);
+  };
+
+  const addShapeElement = (slideId) => {
+    const element = {
+      id: crypto.randomUUID(), type: "shape", shape: "rectangle",
+      x: 12, y: 28, width: 24, height: 9, color: "#d98255",
+    };
+    setSlides((current) => current.map((slide) =>
+      slide.id === slideId
+        ? { ...slide, elements: [...(slide.elements || []), element] }
+        : slide
+    ));
+    setSelectedElementId(element.id);
+  };
+
+  const removeSlideElement = (slideId, elementId) => {
+    setSlides((current) => current.map((slide) =>
+      slide.id === slideId
+        ? { ...slide, elements: (slide.elements || []).filter((element) => element.id !== elementId) }
+        : slide
+    ));
+    setSelectedElementId(null);
+  };
+
+  const moveElement = (slideId, elementId, dx, dy) => {
+    setSlides((current) => current.map((slide) =>
+      slide.id === slideId
+        ? { ...slide, elements: (slide.elements || []).map((element) =>
+            element.id === elementId
+              ? { ...element, x: Math.max(0, Math.min(85, element.x + dx)), y: Math.max(0, Math.min(85, element.y + dy)) }
+              : element
+          ) }
+        : slide
     ));
   };
 
@@ -347,20 +463,31 @@ function App() {
     context.fillStyle = gradient;
     context.fillRect(0, 0, width, height);
 
-    const sidePadding = Math.round(width * 0.075);
-    const headingSize = Math.round(width * 0.055);
-    const captionSize = Math.round(width * 0.025);
-    const textBottom = Math.round(height * 0.09);
-    const maxTextWidth = width - sidePadding * 2;
+    const elements = slide.elements || [
+      { text: slide.heading, x: 8, y: 72, fontSize: 5.5, color: "#ffffff", align: "left" },
+      { text: slide.caption, x: 8, y: 82, fontSize: 2.5, color: "#ffffff", align: "left" },
+    ];
 
-    context.textAlign = "left";
-    context.textBaseline = "alphabetic";
-    context.fillStyle = "#ffffff";
-    context.font = `600 ${headingSize}px Arial, sans-serif`;
-
-    const wrapText = (text, font, maxWidth) => {
-      context.font = font;
-      const words = String(text || "").split(/\s+/).filter(Boolean);
+    elements.forEach((element) => {
+      if (element.type === "shape") {
+        context.fillStyle = element.color || "#d98255";
+        context.fillRect(
+          width * (Number(element.x || 0) / 100),
+          height * (Number(element.y || 0) / 100),
+          width * (Number(element.width || 20) / 100),
+          height * (Number(element.height || 8) / 100)
+        );
+        return;
+      }
+      const fontSize = Math.max(18, Math.round(width * (Number(element.fontSize || 3) / 100)));
+      context.font = `600 ${fontSize}px Arial, sans-serif`;
+      context.fillStyle = element.color || "#ffffff";
+      context.textAlign = element.align || "left";
+      context.textBaseline = "top";
+      const x = width * (Number(element.x ?? 8) / 100);
+      const y = height * (Number(element.y ?? 72) / 100);
+      const maxWidth = width * 0.84;
+      const words = String(element.text || "").split(/\\s+/).filter(Boolean);
       const lines = [];
       let line = "";
       for (const word of words) {
@@ -368,44 +495,18 @@ function App() {
         if (context.measureText(candidate).width > maxWidth && line) {
           lines.push(line);
           line = word;
-        } else {
-          line = candidate;
-        }
+        } else line = candidate;
       }
       if (line) lines.push(line);
-      return lines;
-    };
-
-    const headingFont = `600 ${headingSize}px Arial, sans-serif`;
-    const captionFont = `${captionSize}px Arial, sans-serif`;
-    const headingLines = wrapText(slide.heading, headingFont, maxTextWidth).slice(0, 3);
-    const captionLines = wrapText(slide.caption, captionFont, maxTextWidth).slice(0, 4);
-    const headingLineHeight = Math.round(headingSize * 1.18);
-    const captionLineHeight = Math.round(captionSize * 1.45);
-    const totalTextHeight =
-      headingLines.length * headingLineHeight +
-      (captionLines.length ? Math.round(captionSize * 0.8) + captionLines.length * captionLineHeight : 0);
-    let y = height - textBottom - totalTextHeight + headingLineHeight;
-
-    context.font = headingFont;
-    headingLines.forEach((line) => {
-      context.fillText(line, sidePadding, y, maxTextWidth);
-      y += headingLineHeight;
-    });
-
-    if (captionLines.length) {
-      y += Math.round(captionSize * 0.8);
-      context.font = captionFont;
-      context.fillStyle = "rgba(255,255,255,0.92)";
-      captionLines.forEach((line) => {
-        context.fillText(line, sidePadding, y, maxTextWidth);
-        y += captionLineHeight;
+      lines.slice(0, 5).forEach((textLine, lineIndex) => {
+        context.fillText(textLine, x, y + lineIndex * fontSize * 1.2, maxWidth);
       });
-    }
+    });
 
     context.fillStyle = "rgba(255,255,255,0.8)";
     context.font = `${Math.round(width * 0.018)}px Arial, sans-serif`;
-    context.fillText(`SNAPSTORY  ·  ${String(slides.indexOf(slide) + 1).padStart(2, "0")}`, sidePadding, height - Math.round(height * 0.035));
+    context.textAlign = "left";
+    context.fillText(`SNAPSTORY  ·  ${String(slides.indexOf(slide) + 1).padStart(2, "0")}`, Math.round(width * 0.075), height - Math.round(height * 0.035));
 
     return canvas;
   };
@@ -938,10 +1039,15 @@ function App() {
                     <div className="text-center sm:text-left">
                       <div className="text-3xl">✦</div>
                       <h3 className="mt-3 font-serif text-2xl sm:text-3xl">
-                        Your carousel preview
+                        {carouselTitle || "Your carousel preview"}
                       </h3>
+                      {carouselHook && (
+                        <p className="mt-2 max-w-xl font-serif text-lg italic text-[#a86643]">
+                          {carouselHook}
+                        </p>
+                      )}
                       <p className="mt-2 max-w-xl text-sm leading-7 text-[#777168]">
-                        Review your carousel first. When you're happy with the result, use Edit to make changes to individual slides.
+                        Click Edit, then click any text directly on a slide to change it. Add, move, or delete text on the image.
                       </p>
                       <p className="mt-3 text-xs text-[#898176]">
                         {slides.length} slides · {slideSize === "portrait" ? "1080 × 1350" : slideSize === "square" ? "1080 × 1080" : "1080 × 566"} · {selectedTemplate}
@@ -956,52 +1062,82 @@ function App() {
                     </button>
                   </div>
 
-                  <div className="mt-7 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="mt-7 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
                     {slides.map((item, index) => (
                       <div key={item.id} className="overflow-hidden rounded-xl bg-white p-2 shadow-sm">
-                        <img
-                          src={item.preview}
-                          alt={`Carousel slide ${index + 1}`}
-                          className={`${slideSize === "portrait" ? "aspect-[4/5]" : slideSize === "square" ? "aspect-square" : "aspect-[1.91/1]"} w-full rounded-lg object-cover`}
-                        />
-                        <div className="px-2 py-3">
-                          <div className="flex items-center justify-between">
-                            <span className="text-xs font-semibold text-[#29251f]">
-                              SLIDE {String(index + 1).padStart(2, "0")}
-                            </span>
-                            <span className="text-xs text-[#898176]">
-                              {index + 1} / {slides.length}
-                            </span>
-                          </div>
-                          {showEditor ? (
-                            <div className="mt-3 space-y-3">
-                              <div>
-                                <label className="mb-1 block text-[11px] font-semibold text-[#625b52]">Heading</label>
-                                <input value={item.heading} onChange={(event) => updateSlide(item.id, "heading", event.target.value)} maxLength={80} className="w-full rounded-lg border border-[#e4d6c8] bg-[#faf8f3] px-3 py-2 text-sm outline-none focus:border-[#d98255]" />
-                              </div>
-                              <div>
-                                <label className="mb-1 block text-[11px] font-semibold text-[#625b52]">Caption</label>
-                                <textarea value={item.caption} onChange={(event) => updateSlide(item.id, "caption", event.target.value)} rows={2} maxLength={220} className="w-full resize-y rounded-lg border border-[#e4d6c8] bg-[#faf8f3] px-3 py-2 text-xs leading-5 outline-none focus:border-[#d98255]" />
-                              </div>
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex gap-1">
-                                  <button type="button" onClick={() => moveSlide(index, -1)} disabled={index === 0} className="rounded-full border border-[#e4d6c8] px-3 py-1.5 text-xs disabled:opacity-30">Move ↑</button>
-                                  <button type="button" onClick={() => moveSlide(index, 1)} disabled={index === slides.length - 1} className="rounded-full border border-[#e4d6c8] px-3 py-1.5 text-xs disabled:opacity-30">Move ↓</button>
-                                </div>
-                                <button type="button" onClick={() => startReplacingPhoto(item.id)} className="rounded-full border border-[#d9c7b5] px-3 py-1.5 text-xs font-semibold text-[#625b52] hover:border-[#d98255]">Replace photo</button>
-                                <button type="button" onClick={() => removeSlide(item.id)} className="rounded-full border border-[#ead0c9] px-3 py-1.5 text-xs font-semibold text-[#a45e4d] hover:bg-[#fff2ef]">Remove</button>
-                              </div>
-                            </div>
+                        <div className={`${slideSize === "portrait" ? "aspect-[4/5]" : slideSize === "square" ? "aspect-square" : "aspect-[1.91/1]"} relative w-full overflow-hidden rounded-lg bg-[#29251f]`}>
+                          <img src={item.preview} alt={`Carousel slide ${index + 1}`} className="absolute inset-0 h-full w-full object-cover" />
+                          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/65 via-transparent to-transparent" />
+                          {(item.elements || []).map((element) => element.type === "shape" ? (
+                            <div
+                              key={element.id}
+                              onClick={() => showEditor && setSelectedElementId(element.id)}
+                              className={`absolute z-10 ${showEditor ? "cursor-pointer hover:outline hover:outline-2 hover:outline-white" : "pointer-events-none"}`}
+                              style={{ left: `${element.x}%`, top: `${element.y}%`, width: `${element.width}%`, height: `${element.height}%`, backgroundColor: element.color, borderRadius: "8px" }}
+                            />
                           ) : (
-                            <>
-                              <p className="mt-2 text-sm font-semibold text-[#29251f]">{item.heading}</p>
-                              <p className="mt-1 text-xs leading-5 text-[#777168]">{item.caption}</p>
-                            </>
+                            <div
+                              key={element.id}
+                              contentEditable={showEditor}
+                              suppressContentEditableWarning
+                              spellCheck={false}
+                              onClick={() => showEditor && setSelectedElementId(element.id)}
+                              onBlur={(event) => updateSlideElement(item.id, element.id, { text: event.currentTarget.textContent || "" })}
+                              className={`absolute z-10 min-w-[24px] max-w-[84%] whitespace-pre-wrap break-words rounded-sm outline-none ${showEditor ? "cursor-text hover:outline hover:outline-1 hover:outline-dashed hover:outline-white focus:outline focus:outline-2 focus:outline-[#f4b183]" : "pointer-events-none"}`}
+                              style={{ left: `${element.x}%`, top: `${element.y}%`, color: element.color || "#ffffff", fontSize: `${Number(element.fontSize || 3) * 0.32}rem`, textAlign: element.align || "left", fontWeight: 600, lineHeight: 1.2 }}
+                            >{element.text}</div>
+                          ))}
+                          {showEditor && selectedElementId && (item.elements || []).some((element) => element.id === selectedElementId) && (
+                            <div className="absolute bottom-2 left-2 right-2 z-20 flex flex-wrap items-center justify-center gap-1 rounded-xl bg-[#29251f]/90 p-2 text-white shadow-lg">
+                              <span className="px-1 text-[10px]">Move</span>
+                              <button type="button" onClick={() => moveElement(item.id, selectedElementId, -2, 0)} className="rounded bg-white/15 px-2 py-1 text-xs">←</button>
+                              <button type="button" onClick={() => moveElement(item.id, selectedElementId, 2, 0)} className="rounded bg-white/15 px-2 py-1 text-xs">→</button>
+                              <button type="button" onClick={() => moveElement(item.id, selectedElementId, 0, -3)} className="rounded bg-white/15 px-2 py-1 text-xs">↑</button>
+                              <button type="button" onClick={() => moveElement(item.id, selectedElementId, 0, 3)} className="rounded bg-white/15 px-2 py-1 text-xs">↓</button>
+                              <button type="button" onClick={() => removeSlideElement(item.id, selectedElementId)} className="rounded bg-red-500 px-2 py-1 text-xs">Delete</button>
+                            </div>
                           )}
                         </div>
+                        <div className="flex items-center justify-between px-2 py-3">
+                          <span className="text-xs font-semibold text-[#29251f]">SLIDE {String(index + 1).padStart(2, "0")}</span>
+                          <span className="text-xs text-[#898176]">{index + 1} / {slides.length}</span>
+                        </div>
+                        {showEditor && (
+                          <div className="flex flex-wrap gap-2 px-2 pb-2">
+                            <button type="button" onClick={() => addTextElement(item.id)} className="rounded-full border border-[#e4d6c8] px-3 py-1.5 text-xs font-semibold hover:border-[#d98255]">＋ Add text</button>
+                            <button type="button" onClick={() => addShapeElement(item.id)} className="rounded-full border border-[#e4d6c8] px-3 py-1.5 text-xs font-semibold hover:border-[#d98255]">＋ Add shape</button>
+                            <button type="button" onClick={() => moveSlide(index, -1)} disabled={index === 0} className="rounded-full border border-[#e4d6c8] px-3 py-1.5 text-xs disabled:opacity-30">Move slide ↑</button>
+                            <button type="button" onClick={() => moveSlide(index, 1)} disabled={index === slides.length - 1} className="rounded-full border border-[#e4d6c8] px-3 py-1.5 text-xs disabled:opacity-30">Move slide ↓</button>
+                            <button type="button" onClick={() => startReplacingPhoto(item.id)} className="rounded-full border border-[#d9c7b5] px-3 py-1.5 text-xs">Replace photo</button>
+                            <button type="button" onClick={() => removeSlide(item.id)} className="rounded-full border border-[#ead0c9] px-3 py-1.5 text-xs text-[#a45e4d]">Remove slide</button>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
+
+                  {(carouselCaption || carouselHashtags.length > 0 || carouselCta) && (
+                    <div className="mt-6 rounded-2xl border border-[#eadfd2] bg-white p-5">
+                      <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#c27a50]">
+                        AI-generated Instagram copy
+                      </p>
+                      {carouselCta && (
+                        <p className="mt-3 text-sm font-semibold text-[#29251f]">
+                          Final slide CTA: {carouselCta}
+                        </p>
+                      )}
+                      {carouselCaption && (
+                        <p className="mt-3 whitespace-pre-wrap text-sm leading-7 text-[#625b52]">
+                          {carouselCaption}
+                        </p>
+                      )}
+                      {carouselHashtags.length > 0 && (
+                        <p className="mt-3 text-sm leading-6 text-[#a86643]">
+                          {carouselHashtags.map((tag) => String(tag).startsWith("#") ? tag : `#${tag}`).join(" ")}
+                        </p>
+                      )}
+                    </div>
+                  )}
 
                   {showEditor && (
                     <div className="mt-5 rounded-xl border border-dashed border-[#d9c7b5] bg-white/70 p-4">
@@ -1267,7 +1403,7 @@ function App() {
             <div>
               <p className="text-xs font-semibold uppercase tracking-[0.25em] text-[#c27a50]">Ready to share</p>
               <h2 className="mt-4 font-serif text-3xl sm:text-4xl">Export in the format you need.</h2>
-              <p className="mt-4 text-sm leading-7 text-[#777168]">Plan your carousel for social media or keep a copy for later. These are the intended export options; file export is not connected yet.</p>
+              <p className="mt-4 text-sm leading-7 text-[#777168]">Export your finished slides as individual images or one PDF file.</p>
             </div>
             <div className="grid gap-3 sm:grid-cols-3">
               {[
